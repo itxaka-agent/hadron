@@ -14,6 +14,18 @@ mkdir -p "$test_dir/bin"
 cat > "$test_dir/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
+  *"imagetools inspect"*)
+    # Labels of one published tag, the way the registry returns them.
+    case "$*" in
+      */git:2.55.0*) echo '{"linux/amd64":{"config":{"Labels":{"io.kairos.hadron.layer.hadron-compat":">=0.6.1","io.kairos.hadron.layer.kernel-compat":"7.3.x"}}}}' ;;
+      */git:2.54.0*) echo '{"linux/amd64":{"config":{"Labels":{"org.opencontainers.image.base.name":"ghcr.io/kairos-io/hadron-toolchain:v0.6.1"}}}}' ;;
+      */git:2.53.0*) echo '{"linux/amd64":{"config":{"Labels":{"org.opencontainers.image.base.name":"ghcr.io/kairos-io/hadron-toolchain:main"}}}}' ;;
+      */git:2.52.0*) echo '{"linux/amd64":{"config":{"Labels":{"org.opencontainers.image.base.name":"ghcr.io/kairos-io/hadron-toolchain:v0.5.0"}}}}' ;;
+      */drbd:9.3.5-k7.3.8*|*/drbd:9.3.5\ *) echo '{"linux/amd64":{"config":{"Labels":{"io.kairos.hadron.layer.kernel-compat":"7.3.8"}}}}' ;;
+      */drbd:9.3.5-k7.3.7*) echo '{"linux/amd64":{"config":{"Labels":{"io.kairos.hadron.layer.kernel-compat":"7.3.7"}}}}' ;;
+      *) echo '{}' ;;
+    esac
+    ;;
   *"--list"*)
     echo '[{"name":"KERNEL_LAYERS","value":"{\"drbd\":\"*\",\"zfs\":\"<= 7.3.x\"}"}]'
     ;;
@@ -35,7 +47,7 @@ cat > "$test_dir/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
   *hadron-layers%2Fgit/versions*)
-    echo '[{"name":"sha256:layergit","created_at":"2026-08-01T00:00:00Z","metadata":{"container":{"tags":["2.55.0","latest","main"]}}},{"name":"sha256:prbuild","created_at":"2026-08-04T00:00:00Z","metadata":{"container":{"tags":["pr-967","sha-0ae01f5"]}}}]' ;;
+    echo '[{"name":"sha256:layergit","created_at":"2026-08-01T00:00:00Z","metadata":{"container":{"tags":["2.55.0","latest","main"]}}},{"name":"sha256:layergit54","created_at":"2026-07-01T00:00:00Z","metadata":{"container":{"tags":["2.54.0"]}}},{"name":"sha256:layergit53","created_at":"2026-06-01T00:00:00Z","metadata":{"container":{"tags":["2.53.0"]}}},{"name":"sha256:layergit52","created_at":"2026-05-01T00:00:00Z","metadata":{"container":{"tags":["2.52.0"]}}},{"name":"sha256:prbuild","created_at":"2026-08-04T00:00:00Z","metadata":{"container":{"tags":["pr-967","sha-0ae01f5"]}}}]' ;;
   *hadron-layers%2Fdrbd/versions*)
     echo '[{"name":"sha256:drbd8","created_at":"2026-08-03T00:00:00Z","metadata":{"container":{"tags":["9.3.5-k7.3.8","9.3.5"]}}},{"name":"sha256:drbd7","created_at":"2026-08-02T00:00:00Z","metadata":{"container":{"tags":["9.3.5-k7.3.7"]}}}]' ;;
   *hadron-layers%2Fzfs/versions*)
@@ -49,10 +61,21 @@ case "$*" in
   *) echo "unexpected gh invocation: $*" >&2; exit 2 ;;
 esac
 EOF
-chmod +x "$test_dir/bin/docker" "$test_dir/bin/gh"
+# The Dockerfile of a Hadron release names its kernel.
+cat > "$test_dir/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *hadron/v0.5.0/Dockerfile) echo "ARG KERNEL_VERSION=7.2.11" ;;
+  *) exit 22 ;;
+esac
+EOF
+chmod +x "$test_dir/bin/docker" "$test_dir/bin/gh" "$test_dir/bin/curl"
+
+# 2.54.0 has no label: the backfill file names its kernel series.
+echo '{"git":{"2.54.0":"7.9.x"}}' > "$test_dir/backfill.json"
 
 output="$test_dir/releases.json"
-(cd "$layers_dir" && PATH="$test_dir/bin:$PATH" REPO=kairos-io/hadron ./site/build-data.sh "$output")
+(cd "$layers_dir" && BACKFILL="$test_dir/backfill.json" PATH="$test_dir/bin:$PATH" REPO=kairos-io/hadron ./site/build-data.sh "$output")
 
 check() { jq -e "$1" "$output" >/dev/null || { echo "FAILED: $1" >&2; exit 1; }; }
 
@@ -63,9 +86,20 @@ check '[.layers[].name] == ["drbd", "git", "zfs"]'
 # comes from KERNEL_LAYERS.
 check '(.layers[] | select(.name == "drbd") | .tags | map({tag, kernel}) | sort_by(.tag)) == [{"tag":"9.3.5","kernel":null},{"tag":"9.3.5-k7.3.7","kernel":"7.3.7"},{"tag":"9.3.5-k7.3.8","kernel":"7.3.8"}]'
 check '(.layers[] | select(.name == "drbd") | .latest) == "9.3.5"'
-check '(.layers[] | select(.name == "drbd") | .kernel_compat) == "*"'
 check '(.layers[] | select(.name == "zfs") | .kernel_compat) == "<= 7.3.x"'
-check '(.layers[] | select(.name == "git") | .kernel_compat) == "*"'
+
+# Compat is per tag. A tag with the label keeps it, an older tag without one
+# gets the backfilled series, else the kernel series of the Hadron release its
+# toolchain base names, and a tag with neither makes no claim. The layer
+# carries the compat of its latest tag, and falls back to the KERNEL_LAYERS
+# range (zfs above) only when nothing is published.
+check '(.layers[] | select(.name == "git") | .tags[] | select(.tag == "2.55.0") | [.hadron_compat, .kernel_compat]) == [">=0.6.1", "7.3.x"]'
+check '(.layers[] | select(.name == "git") | .tags[] | select(.tag == "2.54.0") | .kernel_compat) == "7.9.x"'
+check '(.layers[] | select(.name == "git") | .tags[] | select(.tag == "2.52.0") | .kernel_compat) == "7.2.x"'
+check '(.layers[] | select(.name == "git") | .tags[] | select(.tag == "2.53.0") | [.hadron_compat, .kernel_compat]) == ["*", "*"]'
+check '(.layers[] | select(.name == "git") | [.hadron_compat, .kernel_compat]) == [">=0.6.1", "7.3.x"]'
+check '(.layers[] | select(.name == "drbd") | .tags | map({tag, kernel_compat}) | sort_by(.tag)) == [{"tag":"9.3.5","kernel_compat":"7.3.8"},{"tag":"9.3.5-k7.3.7","kernel_compat":"7.3.7"},{"tag":"9.3.5-k7.3.8","kernel_compat":"7.3.8"}]'
+check '(.layers[] | select(.name == "drbd") | .kernel_compat) == "7.3.8"'
 
 # Sysext artifacts are matched to the tag they were pushed with, kernel build
 # included, and unrelated tags stay out.

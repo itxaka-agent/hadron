@@ -45,9 +45,12 @@
 ##     ]
 ##   }
 ##
-## kernel_compat of a kernel-module layer is its range in KERNEL_LAYERS, `*` for
-## the others. `kernel` on a tag is the exact kernel that build is for, and is
-## absent on a layer without kernel modules.
+## hadron_compat and kernel_compat are per tag, read from the labels of the
+## published image (compat-backfill.json and the toolchain release cover tags
+## published before the labels), and the layer carries those of its latest tag.
+## For a layer with no published tag, kernel_compat is its range in
+## KERNEL_LAYERS, `*` for the others. `kernel` on a tag is the exact kernel that
+## build is for, and is absent on a layer without kernel modules.
 ##
 ## Environment:
 ##   REPO       owner/repo the catalog belongs to (required)
@@ -75,6 +78,51 @@ kernel_ranges=$(docker buildx bake --progress=quiet --list type=variables,format
 toolchain=$(jq -r 'first(.target[] | .args.HADRON_TOOLCHAIN_VERSION // empty) // ""' <<<"$bake")
 
 layers='[]'
+## Kernel series ("7.3.x") of a Hadron release, read from the ARG KERNEL_VERSION
+## in that release's Dockerfile. Cached per release; empty when unknown.
+declare -A KSERIES_CACHE=()
+kernel_series_of() {
+  local ver="$1"
+  if [[ -z "${KSERIES_CACHE[$ver]+x}" ]]; then
+    KSERIES_CACHE[$ver]=$(curl -fsSL "https://raw.githubusercontent.com/kairos-io/hadron/${ver}/Dockerfile" 2>/dev/null \
+      | sed -n 's/^ARG KERNEL_VERSION=\([0-9]*\.[0-9]*\)\..*/\1.x/p' | head -1 || true)
+  fi
+  printf '%s' "${KSERIES_CACHE[$ver]}"
+}
+
+BACKFILL="${BACKFILL:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/compat-backfill.json}"
+
+## Add hadron_compat and kernel_compat to every tag of an image. Compat is a
+## property of each published tag, not of the layer: drbd 9.3.4 was built for
+## one kernel series and a later tag for another. The labels are read from the
+## published image itself. A tag built before the labels existed has none, so
+## its kernel series comes from compat-backfill.json, else from the Hadron
+## release its toolchain base image names. If both fail the tag makes no claim
+## ("*").
+compat_per_tag() {
+  local image="$1" tags="$2" tag labels base ver hc kc out='[]'
+  while IFS= read -r tag; do
+    labels=$(docker buildx imagetools inspect "${image}:${tag}" --format '{{json .Image}}' 2>/dev/null \
+      | jq -c 'if type == "object" then ([.[]? | .config.Labels? // empty] | first) // {} else {} end' 2>/dev/null) || labels='{}'
+    [[ -n "$labels" ]] || labels='{}'
+    hc=$(jq -r '.["io.kairos.hadron.layer.hadron-compat"] // ""' <<<"$labels")
+    kc=$(jq -r '.["io.kairos.hadron.layer.kernel-compat"] // ""' <<<"$labels")
+    if [[ -z "$kc" && -f "$BACKFILL" ]]; then
+      kc=$(jq -r --arg l "${image##*/}" --arg t "$tag" '.[$l][$t] // ""' "$BACKFILL")
+    fi
+    if [[ -z "$kc" ]]; then
+      base=$(jq -r '.["org.opencontainers.image.base.name"] // ""' <<<"$labels")
+      ver="${base##*:}"
+      [[ "$ver" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && kc=$(kernel_series_of "$ver")
+    fi
+    out=$(jq --arg tag "$tag" --arg hc "${hc:-*}" --arg kc "${kc:-*}" \
+      '. += [{key: $tag, hc: $hc, kc: $kc}]' <<<"$out")
+  done < <(jq -r '.[].tag' <<<"$tags")
+  jq --argjson c "$out" '
+    map(. as $t | ($c | map(select(.key == $t.tag)) | first) as $m
+      | . + {hadron_compat: ($m.hc // "*"), kernel_compat: ($m.kc // "*")})' <<<"$tags"
+}
+
 for layer in $(jq -r '[.target[] | .context] | unique[]' <<<"$bake"); do
   ## One target describes the layer: the labels are the same for every kernel
   ## build of it.
@@ -143,6 +191,8 @@ for layer in $(jq -r '[.target[] | .context] | unique[]' <<<"$bake"); do
           ({}; .[$artifact.arch] = {oci: $artifact.oci})))
   ' <<<"$tags")
 
+  tags=$(compat_per_tag "$image" "$tags")
+
   ## "Latest" is the highest plain version tag, else the newest by date.
   latest=$(jq -r '
       (map(select(.tag | test("^[0-9]+(\\.[0-9]+)*$")))
@@ -151,6 +201,14 @@ for layer in $(jq -r '[.target[] | .context] | unique[]' <<<"$bake"); do
         | .[0].tag)
       // (.[0].tag // "")
     ' <<<"$tags")
+
+  ## The layer-level fields describe the latest tag. The bake labels and the
+  ## KERNEL_LAYERS range are only the fallback for a layer with no published tag.
+  latest_compat=$(jq -c --arg l "$latest" 'map(select(.tag == $l)) | first // empty | [.hadron_compat, .kernel_compat]' <<<"$tags")
+  if [[ -n "$latest_compat" ]]; then
+    hadron_compat=$(jq -r '.[0]' <<<"$latest_compat")
+    kernel_compat=$(jq -r '.[1]' <<<"$latest_compat")
+  fi
 
   layers=$(jq \
     --arg name "$layer" --arg title "$title" --arg description "$description" \
